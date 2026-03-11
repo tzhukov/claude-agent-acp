@@ -864,11 +864,17 @@ export function createFileEditInterceptor(logger: Logger, cwd?: string): FileEdi
       // Files outside the project (e.g. ~/.claude/settings.json) should be
       // handled by the native Claude Code tools without routing through ACP.
       if (resolvedCwd) {
-        const resolvedFilePath = path.resolve(filePath);
-        if (
-          !resolvedFilePath.startsWith(resolvedCwd + path.sep) &&
-          resolvedFilePath !== resolvedCwd
-        ) {
+        const absoluteFilePath = path.resolve(filePath);
+        // Resolve symlinks to prevent symlink escape attacks. Fall back to
+        // the lexical path when the file doesn't exist yet (new Write).
+        let resolvedFilePath: string;
+        try {
+          resolvedFilePath = fs.realpathSync(absoluteFilePath);
+        } catch {
+          resolvedFilePath = absoluteFilePath;
+        }
+        const relative = path.relative(resolvedCwd, resolvedFilePath);
+        if (relative.startsWith("..") || path.isAbsolute(relative)) {
           return;
         }
       }

@@ -1246,7 +1246,7 @@ export class ClaudeAcpAgent implements Agent {
       ...(maxThinkingTokens !== undefined && { maxThinkingTokens }),
       ...userProvidedOptions,
       env: {
-        ...process.env,
+        ...safeProcessEnv(),
         ...userProvidedOptions?.env,
         ...createEnvForGateway(this.gatewayAuthMeta),
       },
@@ -1412,15 +1412,50 @@ export class ClaudeAcpAgent implements Agent {
   }
 }
 
+// Environment variables that can enable library/code injection and must not be
+// forwarded to child processes from the parent environment.
+const BLOCKED_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+]);
+
+/**
+ * Returns a copy of `process.env` with known-dangerous injection variables removed.
+ */
+function safeProcessEnv(): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!BLOCKED_ENV_KEYS.has(key)) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 function createEnvForGateway(gatewayMeta?: GatewayAuthMeta) {
   if (!gatewayMeta) {
     return {};
   }
+  const baseUrl = gatewayMeta.gateway.baseUrl;
+  if (!baseUrl.startsWith("https://")) {
+    throw new Error(
+      `Gateway baseUrl must use https://. Received: ${baseUrl.slice(0, 64)}`,
+    );
+  }
+  // Strip CR/LF from header names and values to prevent header-injection attacks.
+  const sanitizedHeaders = Object.entries(gatewayMeta.gateway.headers).map(
+    ([key, value]) => {
+      const safeKey = key.replace(/[\r\n:]/g, "");
+      const safeValue = value.replace(/[\r\n]/g, "");
+      return `${safeKey}: ${safeValue}`;
+    },
+  );
   return {
-    ANTHROPIC_BASE_URL: gatewayMeta.gateway.baseUrl,
-    ANTHROPIC_CUSTOM_HEADERS: Object.entries(gatewayMeta.gateway.headers)
-      .map(([key, value]) => `${key}: ${value}`)
-      .join("\n"),
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_CUSTOM_HEADERS: sanitizedHeaders.join("\n"),
     ANTHROPIC_AUTH_TOKEN: "", // Must be specified to bypass claude login requirement
   };
 }
@@ -1642,9 +1677,14 @@ export function promptToClaude(prompt: PromptRequest): SDKUserMessage {
             type: "text",
             text: formattedUri,
           });
+          const safeUri = chunk.resource.uri
+            .replace(/&/g, "&amp;")
+            .replace(/"/g, "&quot;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
           context.push({
             type: "text",
-            text: `\n<context ref="${chunk.resource.uri}">\n${chunk.resource.text}\n</context>`,
+            text: `\n<context ref="${safeUri}">\n${chunk.resource.text}\n</context>`,
           });
         }
         // Ignore blob resources (unsupported)
@@ -1831,9 +1871,9 @@ export function toAcpNotifications(
 
           let rawInput;
           try {
-            rawInput = JSON.parse(JSON.stringify(chunk.input));
+            rawInput = structuredClone(chunk.input);
           } catch {
-            // ignore if we can't turn it to JSON
+            // ignore if we can't clone the input
           }
 
           if (alreadyCached) {
